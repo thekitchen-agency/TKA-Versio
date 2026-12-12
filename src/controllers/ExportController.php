@@ -17,6 +17,7 @@ class ExportController extends Controller
 {
     public function actionIndex(): Response
     {
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
         $this->getView()->registerAssetBundle(CpAsset::class);
         $settings = Plugin::getInstance()->getSettings();
 
@@ -36,10 +37,19 @@ class ExportController extends Controller
         $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
 
         $category = (string)$this->request->getParam('category', 'site');
-        $format = (string)$this->request->getParam('format', 'csv');
+        $allowedCategories = Plugin::getInstance()->getSettings()->getCategories();
+        if (!in_array($category, $allowedCategories, true)) {
+            $category = $allowedCategories[0] ?? 'site';
+        }
 
+        $format = strtolower((string)$this->request->getParam('format', 'csv'));
+        if (!in_array($format, ['csv', 'json'], true)) {
+            $format = 'csv';
+        }
+
+        $safeCategory = preg_replace('/[^a-zA-Z0-9_\-]/', '_', $category) ?: 'site';
         $date = (new \DateTime())->format('Y-m-d');
-        $filename = "translations-{$category}-{$date}.{$format}";
+        $filename = "translations-{$safeCategory}-{$date}.{$format}";
 
         if ($format === 'json') {
             $content = Plugin::getInstance()->importExport->exportJson($category);

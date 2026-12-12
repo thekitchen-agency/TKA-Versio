@@ -19,6 +19,7 @@ class ImportController extends Controller
 {
     public function actionIndex(): Response
     {
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
         $this->getView()->registerAssetBundle(CpAsset::class);
         $settings = Plugin::getInstance()->getSettings();
 
@@ -53,6 +54,10 @@ class ImportController extends Controller
         $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
 
         $category = (string)$this->request->getRequiredBodyParam('category');
+        $allowedCategories = Plugin::getInstance()->getSettings()->getCategories();
+        if (!in_array($category, $allowedCategories, true)) {
+            $category = $allowedCategories[0] ?? 'site';
+        }
         $file = UploadedFile::getInstanceByName('csvFile');
 
         if (!$file || !file_exists($file->tempName)) {

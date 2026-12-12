@@ -54,10 +54,10 @@ class ImportExportService extends Component
 
             foreach ($sourceRows as $sRow) {
                 $id = $sRow['id'];
-                $line = [$sRow['message']];
+                $line = [$this->sanitizeCsvCell((string)$sRow['message'])];
 
                 foreach ($localeIds as $loc) {
-                    $line[] = $translations[$id][$loc] ?? '';
+                    $line[] = $this->sanitizeCsvCell((string)($translations[$id][$loc] ?? ''));
                 }
 
                 fputcsv($fp, $line);
@@ -69,6 +69,18 @@ class ImportExportService extends Component
         fclose($fp);
 
         return $csv ?: '';
+    }
+
+    /**
+     * Prevent CSV formula injection when exported files are opened in spreadsheet apps.
+     */
+    private function sanitizeCsvCell(string $value): string
+    {
+        if ($value !== '' && preg_match('/^[=+\-@\t\r]/', $value)) {
+            return "'" . $value;
+        }
+
+        return $value;
     }
 
     /**

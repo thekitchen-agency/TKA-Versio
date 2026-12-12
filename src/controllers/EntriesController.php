@@ -21,6 +21,7 @@ class EntriesController extends Controller
      */
     public function actionIndex(): Response
     {
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
         $this->getView()->registerAssetBundle(EntryTranslatorAsset::class);
 
         $settings = Plugin::getInstance()->getSettings();
@@ -67,6 +68,7 @@ class EntriesController extends Controller
     public function actionGetEntries(): Response
     {
         $this->requireAcceptsJson();
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
 
         $sectionId = (int)$this->request->getParam('sectionId');
         $sourceSiteId = (int)$this->request->getParam('sourceSiteId', Craft::$app->getSites()->getPrimarySite()->id);
@@ -100,6 +102,7 @@ class EntriesController extends Controller
     public function actionGetEntryData(): Response
     {
         $this->requireAcceptsJson();
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
 
         $entryId = (int)$this->request->getParam('entryId');
         $sourceSiteId = (int)$this->request->getParam('sourceSiteId', Craft::$app->getSites()->getPrimarySite()->id);

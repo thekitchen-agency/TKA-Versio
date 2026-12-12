@@ -18,6 +18,7 @@ class ScannerController extends Controller
 {
     public function actionIndex(): Response
     {
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
         $this->getView()->registerAssetBundle(CpAsset::class);
         $settings = Plugin::getInstance()->getSettings();
 

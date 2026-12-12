@@ -34,8 +34,17 @@ class CompilerService extends Component
         $stats = [];
 
         foreach ($categories as $category) {
+            if (!preg_match('/^[\w.\-]+$/', $category) || str_contains($category, '..')) {
+                Craft::warning("Skipping unsafe translation category name: {$category}", __METHOD__);
+                continue;
+            }
+
             foreach ($siteLocales as $locale) {
                 $localeId = $locale->id;
+                if (!preg_match('/^[\w\-]+$/', $localeId)) {
+                    continue;
+                }
+
                 $messages = $this->getTranslationsForLocaleAndCategory($category, $localeId);
 
                 // Path: @translations/{locale}/{category}.php
@@ -84,12 +93,14 @@ class CompilerService extends Component
      */
     protected function writePhpTranslationFile(string $filePath, array $messages, string $category, string $language): void
     {
+        $safeCategory = str_replace('*/', '', $category);
+        $safeLanguage = str_replace('*/', '', $language);
         $date = (new \DateTime())->format('Y-m-d H:i:s');
         $code = "<?php\n\n";
         $code .= "/**\n";
         $code .= " * Auto-generated translation file for TKA Translations.\n";
-        $code .= " * Category: {$category}\n";
-        $code .= " * Language: {$language}\n";
+        $code .= " * Category: {$safeCategory}\n";
+        $code .= " * Language: {$safeLanguage}\n";
         $code .= " * Generated: {$date}\n";
         $code .= " * DO NOT EDIT DIRECTLY - Managed via Craft CP.\n";
         $code .= " */\n\n";

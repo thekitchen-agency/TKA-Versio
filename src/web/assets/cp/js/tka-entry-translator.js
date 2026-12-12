@@ -21,6 +21,8 @@ class TkaEntryTranslatorManager {
             fields: {},
             matrix: {}
         };
+        this.matrixFieldMap = new Map();
+        this.matrixChainMap = new Map();
 
         this.isLoading = false;
         this.isSaving = false;
@@ -264,13 +266,252 @@ class TkaEntryTranslatorManager {
         }
     }
 
+    getChainKey(chain) {
+        return chain.map(step => `${step.m}:${step.i}`).join('>');
+    }
+
+    getDirtyMatrixValue(chain, fieldHandle) {
+        let cursor = this.dirtyValues.matrix;
+        for (let idx = 0; idx < chain.length; idx++) {
+            const step = chain[idx];
+            const blockObj = cursor?.[step.m]?.[step.i];
+            if (!blockObj) return undefined;
+            if (idx === chain.length - 1) {
+                return blockObj[fieldHandle];
+            }
+            cursor = blockObj._nested;
+        }
+        return undefined;
+    }
+
+    setDirtyMatrixValue(chain, fieldHandle, val) {
+        let cursor = this.dirtyValues.matrix;
+        for (let idx = 0; idx < chain.length; idx++) {
+            const step = chain[idx];
+            if (!cursor[step.m]) cursor[step.m] = {};
+            if (!cursor[step.m][step.i]) cursor[step.m][step.i] = {};
+            if (step.id) {
+                cursor[step.m][step.i]._blockId = step.id;
+            }
+            if (idx === chain.length - 1) {
+                cursor[step.m][step.i][fieldHandle] = val;
+            } else {
+                if (!cursor[step.m][step.i]._nested) cursor[step.m][step.i]._nested = {};
+                cursor = cursor[step.m][step.i]._nested;
+            }
+        }
+    }
+
+    renderFieldCard({ field, currentTgtVal, dataAttrs, aiBtnAttrs, copyBtnClass, copyBtnAttrs, extraStyle = '' }) {
+        const srcVal = (field.sourceValue || '').trim();
+        const isHtml = field.type === 'html';
+        const isTextarea = field.type === 'textarea' || isHtml;
+        const typeLabel = field.type === 'link' ? 'LINK TEXT' : String(field.type || 'text').toUpperCase();
+
+        const inputHtml = isTextarea
+            ? `
+                <textarea class="tka-target-input tka-target-textarea ${isHtml ? 'html' : ''}"
+                          ${dataAttrs}
+                          placeholder="Enter translation…">${this.escapeHtml(currentTgtVal)}</textarea>
+            `
+            : `
+                <input type="text"
+                       class="tka-target-input"
+                       ${dataAttrs}
+                       value="${this.escapeHtml(currentTgtVal)}"
+                       placeholder="Enter translation…">
+            `;
+
+        const aiButton = (this.hasAi && srcVal !== '') ? `
+            <button type="button" class="tka-field-ai-btn ${aiBtnAttrs.className || ''}" ${aiBtnAttrs.attrs} title="Translate with AI">✨ AI</button>
+        ` : '';
+
+        const notTranslatableBadge = (field.translatable === false) ? `
+            <span class="tka-field-type-badge" style="background: rgba(220, 53, 69, 0.1); color: #dc3545;" title="This field is not set to 'Translate for each site' in Craft CMS settings">SHARED</span>
+        ` : '';
+
+        const metaBadge = field.meta ? `
+            <span class="tka-field-meta" title="Link target">${this.escapeHtml(field.meta)}</span>
+        ` : '';
+
+        const emptyLabel = field.isMatrixField ? '(Empty)' : '(Empty in source)';
+        const sourceBoxClass = `tka-source-box ${!srcVal ? 'empty' : ''} ${field.type === 'textarea' ? 'tka-source-box--pre' : ''}`.trim();
+
+        return `
+            <div class="tka-field-card" ${extraStyle ? `style="${extraStyle}"` : ''} ${field.cardDataAttr || ''}>
+                <div class="tka-field-header">
+                    <div class="tka-field-label">
+                        <span>${this.escapeHtml(field.name)}</span>
+                        <span class="tka-field-type-badge">${this.escapeHtml(typeLabel)}</span>
+                        ${metaBadge}
+                        ${notTranslatableBadge}
+                    </div>
+                    <div class="tka-dirty-indicator" style="display: none;" title="Unsaved change"></div>
+                </div>
+
+                <div class="tka-field-grid">
+                    <div>
+                        <div class="${sourceBoxClass}">
+                            ${srcVal ? (isHtml ? field.sourceValue : this.escapeHtml(field.sourceValue)) : emptyLabel}
+                        </div>
+                        ${srcVal ? `
+                            <div class="tka-source-actions">
+                                <button type="button" class="tka-mini-action-btn ${copyBtnClass}" ${copyBtnAttrs}>Copy to Target</button>
+                            </div>
+                        ` : ''}
+                    </div>
+
+                    <div class="tka-target-box">
+                        ${inputHtml}
+                        <div class="tka-target-actions">
+                            ${aiButton}
+                        </div>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
+
+    renderMatrixFieldCard(bf, chain, chainKey) {
+        const dirtyVal = this.getDirtyMatrixValue(chain, bf.handle);
+        const currentTgt = dirtyVal ?? (bf.targetValue || '');
+        const safeChainKey = this.escapeHtml(chainKey);
+        const safeFieldHandle = this.escapeHtml(bf.handle);
+        const dataAttrs = `data-matrix-key="${safeChainKey}" data-block-field="${safeFieldHandle}"`;
+
+        this.matrixFieldMap.set(`${chainKey}::${bf.handle}`, bf);
+
+        return this.renderFieldCard({
+            field: { ...bf, isMatrixField: true },
+            currentTgtVal: currentTgt,
+            dataAttrs,
+            aiBtnAttrs: { className: 'tka-matrix-ai-btn', attrs: dataAttrs },
+            copyBtnClass: 'tka-copy-matrix-to-target-btn',
+            copyBtnAttrs: dataAttrs,
+            extraStyle: 'margin-bottom: 8px;',
+        });
+    }
+
+    renderMatrixSection(m, parentChain = [], isNested = false) {
+        if (!m || !Array.isArray(m.blocks)) return '';
+
+        let blocksHtml = '';
+        let visibleBlocksCount = 0;
+
+        m.blocks.forEach(b => {
+            const chain = [...parentChain, { m: m.handle, i: b.index, id: b.targetId || b.sourceId }];
+            const chainKey = this.getChainKey(chain);
+            this.matrixChainMap.set(chainKey, chain);
+
+            const tabBuckets = new Map();
+            const ensureTab = (tabName) => {
+                const key = tabName || 'Content';
+                if (!tabBuckets.has(key)) {
+                    tabBuckets.set(key, []);
+                }
+                return tabBuckets.get(key);
+            };
+
+            let blockVisibleItems = 0;
+
+            (b.fields || []).forEach(bf => {
+                const bSrcVal = (bf.sourceValue || '').trim();
+                const dirtyVal = this.getDirtyMatrixValue(chain, bf.handle);
+                const bCurrentTgt = dirtyVal ?? (bf.targetValue || '');
+                const bTgtVal = String(bCurrentTgt || '').trim();
+
+                if (this.hideEmptyFields && bSrcVal === '' && bTgtVal === '') {
+                    return;
+                }
+
+                blockVisibleItems++;
+                ensureTab(bf.tabName).push(this.renderMatrixFieldCard(bf, chain, chainKey));
+            });
+
+            (b.nestedMatrixFields || []).forEach(nm => {
+                const nestedHtml = this.renderMatrixSection(nm, chain, true);
+                if (nestedHtml) {
+                    blockVisibleItems++;
+                    ensureTab(nm.tabName).push(nestedHtml);
+                }
+            });
+
+            if (this.hideEmptyFields && blockVisibleItems === 0) {
+                return;
+            }
+
+            visibleBlocksCount++;
+
+            const visibleTabs = Array.from(tabBuckets.entries()).filter(([, items]) => items.length > 0);
+            let blockFieldsHtml = '';
+
+            if (visibleTabs.length > 1) {
+                blockFieldsHtml = visibleTabs.map(([tabName, items]) => `
+                    <div class="tka-block-tab-section">
+                        <div class="tka-block-tab-header">
+                            <span>${this.escapeHtml(tabName)}</span>
+                        </div>
+                        <div class="tka-block-tab-fields">
+                            ${items.join('')}
+                        </div>
+                    </div>
+                `).join('');
+            } else {
+                blockFieldsHtml = visibleTabs.map(([, items]) => items.join('')).join('');
+            }
+
+            blocksHtml += `
+                <div class="tka-matrix-block-card">
+                    <div class="tka-matrix-block-header">
+                        <span>#${b.index + 1} <strong>${this.escapeHtml(b.typeName)}</strong></span>
+                        <span class="light" style="font-size: 11px;">Type: <code>${this.escapeHtml(b.typeHandle)}</code></span>
+                    </div>
+                    <div class="tka-matrix-block-fields">
+                        ${blockFieldsHtml}
+                    </div>
+                </div>
+            `;
+        });
+
+        if (this.hideEmptyFields && visibleBlocksCount === 0) {
+            return '';
+        }
+
+        const sectionClass = isNested ? 'tka-nested-matrix-section' : 'tka-matrix-section';
+        const headerClass = isNested ? 'tka-nested-matrix-header' : 'tka-matrix-header';
+        const titleHtml = isNested
+            ? `<h4 style="margin: 0;">${this.escapeHtml(m.name)}</h4>`
+            : `<h3 style="margin: 0;">${this.escapeHtml(m.name)} (Page Builder)</h3>`;
+
+        return `
+            <div class="${sectionClass}">
+                <div class="${headerClass}">
+                    ${titleHtml}
+                    <span class="light" style="font-size: 12px;">${visibleBlocksCount} of ${m.blocks.length} block(s) shown</span>
+                </div>
+                <div style="display: flex; flex-direction: column; gap: 12px;">
+                    ${blocksHtml || '<div class="light" style="padding: 10px;">All fields in this section are currently empty.</div>'}
+                </div>
+            </div>
+        `;
+    }
+
     renderEditor() {
         if (!this.editorContainer || !this.entryData) return;
 
+        this.matrixFieldMap = new Map();
+        this.matrixChainMap = new Map();
+
         const { entry, sourceSite, targetSite, fields, matrixFields } = this.entryData;
 
-        let fieldsHtml = '';
-        let visibleFieldsCount = 0;
+        const fieldTabBuckets = new Map();
+        const ensureFieldTab = (tabName) => {
+            const key = tabName || 'Content';
+            if (!fieldTabBuckets.has(key)) {
+                fieldTabBuckets.set(key, []);
+            }
+            return fieldTabBuckets.get(key);
+        };
 
         fields.forEach(f => {
             const isTitle = f.handle === 'title';
@@ -281,215 +522,59 @@ class TkaEntryTranslatorManager {
                 : (isSlug
                     ? (this.dirtyValues.slug ?? (f.targetValue || ''))
                     : (this.dirtyValues.fields[f.handle] ?? (f.targetValue || '')));
-            const tgtVal = (currentTgtVal || '').trim();
-            const isHtml = f.type === 'html';
-            const isTextarea = f.type === 'textarea' || isHtml;
+            const tgtVal = String(currentTgtVal || '').trim();
 
             // If hideEmptyFields is active, skip fields where both source and target are empty (except title & slug)
             if (this.hideEmptyFields && !isTitle && !isSlug && srcVal === '' && tgtVal === '') {
                 return;
             }
 
-            visibleFieldsCount++;
+            const safeHandle = this.escapeHtml(f.handle);
+            const cardHtml = this.renderFieldCard({
+                field: { ...f, cardDataAttr: `data-field-handle="${safeHandle}"` },
+                currentTgtVal,
+                dataAttrs: `data-field="${safeHandle}"`,
+                aiBtnAttrs: { className: '', attrs: `data-field="${safeHandle}"` },
+                copyBtnClass: 'tka-copy-to-target-btn',
+                copyBtnAttrs: `data-field="${safeHandle}"`,
+            });
 
-            let inputHtml = '';
-            if (isTextarea) {
-                inputHtml = `
-                    <textarea class="tka-target-input tka-target-textarea ${isHtml ? 'html' : ''}"
-                              data-field="${f.handle}"
-                              placeholder="Enter translation…">${this.escapeHtml(currentTgtVal)}</textarea>
-                `;
-            } else {
-                inputHtml = `
-                    <input type="text"
-                           class="tka-target-input"
-                           data-field="${f.handle}"
-                           value="${this.escapeHtml(currentTgtVal)}"
-                           placeholder="Enter translation…">
-                `;
-            }
-
-            const aiButton = (this.hasAi && srcVal !== '') ? `
-                <button type="button" class="tka-field-ai-btn" data-field="${f.handle}" title="Translate with AI">✨ AI</button>
-            ` : '';
-
-            const notTranslatableBadge = (f.translatable === false) ? `
-                <span class="tka-field-type-badge" style="background: rgba(220, 53, 69, 0.1); color: #dc3545;" title="This field is not set to 'Translate for each site' in Craft CMS settings">SHARED</span>
-            ` : '';
-
-            fieldsHtml += `
-                <div class="tka-field-card" data-field-handle="${f.handle}">
-                    <div class="tka-field-header">
-                        <div class="tka-field-label">
-                            <span>${this.escapeHtml(f.name)}</span>
-                            <span class="tka-field-type-badge">${f.type.toUpperCase()}</span>
-                            ${notTranslatableBadge}
-                        </div>
-                        <div class="tka-dirty-indicator" style="display: none;" title="Unsaved change"></div>
-                    </div>
-
-                    <div class="tka-field-grid">
-                        <!-- Source Column (Left) -->
-                        <div>
-                            <div class="tka-source-box ${!srcVal ? 'empty' : ''}">
-                                ${srcVal ? (isHtml ? f.sourceValue : this.escapeHtml(f.sourceValue)) : '(Empty in source)'}
-                            </div>
-                            ${srcVal ? `
-                                <div class="tka-source-actions">
-                                    <button type="button" class="tka-mini-action-btn tka-copy-to-target-btn" data-field="${f.handle}">Copy to Target</button>
-                                </div>
-                            ` : ''}
-                        </div>
-
-                        <!-- Target Column (Right) -->
-                        <div class="tka-target-box">
-                            ${inputHtml}
-                            <div class="tka-target-actions">
-                                ${aiButton}
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            `;
+            ensureFieldTab(f.tabName).push(cardHtml);
         });
 
-        // Matrix Blocks (Page Builder)
+        const visibleFieldTabs = Array.from(fieldTabBuckets.entries()).filter(([, items]) => items.length > 0);
+        let fieldsHtml = '';
+        if (visibleFieldTabs.length > 1) {
+            fieldsHtml = visibleFieldTabs.map(([tabName, items]) => `
+                <div class="tka-block-tab-section">
+                    <div class="tka-block-tab-header">
+                        <span>${this.escapeHtml(tabName)}</span>
+                    </div>
+                    <div class="tka-block-tab-fields">
+                        ${items.join('')}
+                    </div>
+                </div>
+            `).join('');
+        } else {
+            fieldsHtml = visibleFieldTabs.map(([, items]) => items.join('')).join('');
+        }
+
+        // Matrix Blocks (Page Builder + nested Matrix fields)
         let matrixHtml = '';
         if (matrixFields && matrixFields.length > 0) {
             matrixFields.forEach(m => {
-                let blocksHtml = '';
-                let visibleBlocksCount = 0;
-
-                m.blocks.forEach(b => {
-                    let blockFieldsHtml = '';
-                    let blockVisibleFields = 0;
-
-                    b.fields.forEach(bf => {
-                        const bSrcVal = (bf.sourceValue || '').trim();
-                        const bCurrentTgt = this.dirtyValues.matrix[m.handle]?.[b.index]?.[bf.handle] ?? (bf.targetValue || '');
-                        const bTgtVal = (bCurrentTgt || '').trim();
-                        const isHtml = bf.type === 'html';
-                        const isTextarea = bf.type === 'textarea' || isHtml;
-
-                        // If hideEmptyFields is active, skip empty block fields
-                        if (this.hideEmptyFields && bSrcVal === '' && bTgtVal === '') {
-                            return;
-                        }
-
-                        blockVisibleFields++;
-
-                        let inputHtml = '';
-                        if (isTextarea) {
-                            inputHtml = `
-                                <textarea class="tka-target-input tka-target-textarea ${isHtml ? 'html' : ''}"
-                                          data-matrix="${m.handle}"
-                                          data-block-idx="${b.index}"
-                                          data-block-field="${bf.handle}"
-                                          placeholder="Enter translation…">${this.escapeHtml(bCurrentTgt)}</textarea>
-                            `;
-                        } else {
-                            inputHtml = `
-                                <input type="text"
-                                       class="tka-target-input"
-                                       data-matrix="${m.handle}"
-                                       data-block-idx="${b.index}"
-                                       data-block-field="${bf.handle}"
-                                       value="${this.escapeHtml(bCurrentTgt)}"
-                                       placeholder="Enter translation…">
-                            `;
-                        }
-
-                        const bAiBtn = (this.hasAi && bSrcVal !== '') ? `
-                            <button type="button"
-                                    class="tka-field-ai-btn tka-matrix-ai-btn"
-                                    data-matrix="${m.handle}"
-                                    data-block-idx="${b.index}"
-                                    data-block-field="${bf.handle}"
-                                    title="Translate block field with AI">✨ AI</button>
-                        ` : '';
-
-                        const bNotTranslatableBadge = (bf.translatable === false) ? `
-                            <span class="tka-field-type-badge" style="background: rgba(220, 53, 69, 0.1); color: #dc3545;" title="This field is not set to 'Translate for each site' in Craft CMS settings">SHARED</span>
-                        ` : '';
-
-                        const bCopyToTargetBtn = bSrcVal ? `
-                            <div class="tka-source-actions">
-                                <button type="button" class="tka-mini-action-btn tka-copy-matrix-to-target-btn"
-                                        data-matrix="${m.handle}"
-                                        data-block-idx="${b.index}"
-                                        data-block-field="${bf.handle}">Copy to Target</button>
-                            </div>
-                        ` : '';
-
-                        blockFieldsHtml += `
-                            <div class="tka-field-card" style="margin-bottom: 8px;">
-                                <div class="tka-field-header">
-                                    <div class="tka-field-label">
-                                        <span>${this.escapeHtml(bf.name)}</span>
-                                        <span class="tka-field-type-badge">${bf.type.toUpperCase()}</span>
-                                        ${bNotTranslatableBadge}
-                                    </div>
-                                </div>
-                                <div class="tka-field-grid">
-                                    <div>
-                                        <div class="tka-source-box ${!bSrcVal ? 'empty' : ''}">
-                                            ${bSrcVal ? (isHtml ? bf.sourceValue : this.escapeHtml(bf.sourceValue)) : '(Empty)'}
-                                        </div>
-                                        ${bCopyToTargetBtn}
-                                    </div>
-                                    <div class="tka-target-box">
-                                        ${inputHtml}
-                                        <div class="tka-target-actions">
-                                            ${bAiBtn}
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-                        `;
-                    });
-
-                    // Skip block if no fields are populated/visible
-                    if (this.hideEmptyFields && blockVisibleFields === 0) {
-                        return;
-                    }
-
-                    visibleBlocksCount++;
-
-                    blocksHtml += `
-                        <div class="tka-matrix-block-card">
-                            <div class="tka-matrix-block-header">
-                                <span>#${b.index + 1} <strong>${this.escapeHtml(b.typeName)}</strong></span>
-                                <span class="light" style="font-size: 11px;">Type: <code>${b.typeHandle}</code></span>
-                            </div>
-                            <div class="tka-matrix-block-fields">
-                                ${blockFieldsHtml}
-                            </div>
-                        </div>
-                    `;
-                });
-
-                if (!this.hideEmptyFields || visibleBlocksCount > 0) {
-                    matrixHtml += `
-                        <div class="tka-matrix-section">
-                            <div class="tka-matrix-header">
-                                <h3 style="margin: 0;">${this.escapeHtml(m.name)} (Page Builder)</h3>
-                                <span class="light" style="font-size: 12px;">${visibleBlocksCount} of ${m.blocks.length} block(s) shown</span>
-                            </div>
-                            <div style="display: flex; flex-direction: column; gap: 12px;">
-                                ${blocksHtml || '<div class="light" style="padding: 10px;">All fields in this section are currently empty.</div>'}
-                            </div>
-                        </div>
-                    `;
-                }
+                matrixHtml += this.renderMatrixSection(m, [], false);
             });
         }
+
+        const headingTarget = entry.title ? entry.title : `#${entry.id}`;
 
         const template = `
             <div class="tka-entry-editor">
                 <!-- Editor Sticky Topbar -->
                 <div class="tka-editor-topbar">
                     <div class="tka-editor-title-group">
-                        <h2>${this.escapeHtml(entry.typeName)}: ${this.escapeHtml(entry.id)}</h2>
+                        <h2>${this.escapeHtml(entry.typeName)}: ${this.escapeHtml(headingTarget)}</h2>
                         <div class="light">
                             Section: <strong>${this.escapeHtml(entry.sectionName)}</strong> •
                             Source: <strong>${this.escapeHtml(sourceSite.name)} (${sourceSite.language})</strong> →
@@ -569,8 +654,7 @@ class TkaEntryTranslatorManager {
         // Field inputs (listen to both input and change events)
         const handleInputChange = (e) => {
             const fHandle = e.target.getAttribute('data-field');
-            const mHandle = e.target.getAttribute('data-matrix');
-            const bIdx = e.target.getAttribute('data-block-idx');
+            const mKey = e.target.getAttribute('data-matrix-key');
             const bField = e.target.getAttribute('data-block-field');
             const val = e.target.value;
 
@@ -578,10 +662,11 @@ class TkaEntryTranslatorManager {
                 if (fHandle === 'title') this.dirtyValues.title = val;
                 else if (fHandle === 'slug') this.dirtyValues.slug = val;
                 else this.dirtyValues.fields[fHandle] = val;
-            } else if (mHandle && bIdx !== null && bField) {
-                if (!this.dirtyValues.matrix[mHandle]) this.dirtyValues.matrix[mHandle] = {};
-                if (!this.dirtyValues.matrix[mHandle][bIdx]) this.dirtyValues.matrix[mHandle][bIdx] = {};
-                this.dirtyValues.matrix[mHandle][bIdx][bField] = val;
+            } else if (mKey && bField) {
+                const chain = this.matrixChainMap.get(mKey);
+                if (chain) {
+                    this.setDirtyMatrixValue(chain, bField, val);
+                }
             }
         };
 
@@ -596,7 +681,7 @@ class TkaEntryTranslatorManager {
                 const fHandle = e.currentTarget.getAttribute('data-field');
                 const fieldObj = this.entryData.fields.find(f => f.handle === fHandle);
                 if (fieldObj) {
-                    const input = this.editorContainer.querySelector(`.tka-target-input[data-field="${fHandle}"]`);
+                    const input = this.editorContainer.querySelector(`.tka-target-input[data-field="${CSS.escape(fHandle)}"]`);
                     if (input) {
                         input.value = fieldObj.sourceValue || '';
                         input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -607,17 +692,15 @@ class TkaEntryTranslatorManager {
 
         // Copy source to target buttons (matrix block fields)
         this.editorContainer.querySelectorAll('.tka-copy-matrix-to-target-btn').forEach(btn => {
-            btn.addEventListener('click', (e) => {
-                const mHandle = btn.getAttribute('data-matrix');
-                const bIdx = parseInt(btn.getAttribute('data-block-idx'), 10);
+            btn.addEventListener('click', () => {
+                const mKey = btn.getAttribute('data-matrix-key');
                 const bField = btn.getAttribute('data-block-field');
-
-                const mObj = this.entryData.matrixFields.find(m => m.handle === mHandle);
-                const blockObj = mObj ? mObj.blocks.find(b => b.index === bIdx) : null;
-                const fieldObj = blockObj ? blockObj.fields.find(f => f.handle === bField) : null;
+                const fieldObj = this.matrixFieldMap.get(`${mKey}::${bField}`);
 
                 if (fieldObj) {
-                    const input = this.editorContainer.querySelector(`.tka-target-input[data-matrix="${mHandle}"][data-block-idx="${bIdx}"][data-block-field="${bField}"]`);
+                    const input = this.editorContainer.querySelector(
+                        `.tka-target-input[data-matrix-key="${CSS.escape(mKey)}"][data-block-field="${CSS.escape(bField)}"]`
+                    );
                     if (input) {
                         input.value = fieldObj.sourceValue || '';
                         input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -633,7 +716,7 @@ class TkaEntryTranslatorManager {
                 const fieldObj = this.entryData.fields.find(f => f.handle === fHandle);
                 if (!fieldObj || !fieldObj.sourceValue) return;
 
-                const input = this.editorContainer.querySelector(`.tka-target-input[data-field="${fHandle}"]`);
+                const input = this.editorContainer.querySelector(`.tka-target-input[data-field="${CSS.escape(fHandle)}"]`);
                 btn.disabled = true;
                 btn.textContent = '…';
 
@@ -643,18 +726,16 @@ class TkaEntryTranslatorManager {
 
         // Matrix field AI buttons
         this.editorContainer.querySelectorAll('.tka-matrix-ai-btn').forEach(btn => {
-            btn.addEventListener('click', async (e) => {
-                const mHandle = btn.getAttribute('data-matrix');
-                const bIdx = parseInt(btn.getAttribute('data-block-idx'), 10);
+            btn.addEventListener('click', async () => {
+                const mKey = btn.getAttribute('data-matrix-key');
                 const bField = btn.getAttribute('data-block-field');
-
-                const mObj = this.entryData.matrixFields.find(m => m.handle === mHandle);
-                const blockObj = mObj ? mObj.blocks.find(b => b.index === bIdx) : null;
-                const fieldObj = blockObj ? blockObj.fields.find(f => f.handle === bField) : null;
+                const fieldObj = this.matrixFieldMap.get(`${mKey}::${bField}`);
 
                 if (!fieldObj || !fieldObj.sourceValue) return;
 
-                const input = this.editorContainer.querySelector(`.tka-target-input[data-matrix="${mHandle}"][data-block-idx="${bIdx}"][data-block-field="${bField}"]`);
+                const input = this.editorContainer.querySelector(
+                    `.tka-target-input[data-matrix-key="${CSS.escape(mKey)}"][data-block-field="${CSS.escape(bField)}"]`
+                );
                 btn.disabled = true;
                 btn.textContent = '…';
 
@@ -759,12 +840,24 @@ class TkaEntryTranslatorManager {
                     }
                 }
 
-                // 3. Matrix Blocks
-                if (tData.matrix) {
-                    for (const [mHandle, blocks] of Object.entries(tData.matrix)) {
+                // 3. Matrix Blocks (including nested Matrix fields)
+                const applyMatrixTranslations = (matrixObj, parentParts = []) => {
+                    if (!matrixObj || typeof matrixObj !== 'object') return;
+                    for (const [mHandle, blocks] of Object.entries(matrixObj)) {
+                        if (!blocks || typeof blocks !== 'object') continue;
                         for (const [bIdx, bFields] of Object.entries(blocks)) {
+                            if (!bFields || typeof bFields !== 'object') continue;
+                            const nextParts = [...parentParts, `${mHandle}:${bIdx}`];
+                            const chainKey = nextParts.join('>');
                             for (const [bField, bVal] of Object.entries(bFields)) {
-                                const input = this.editorContainer.querySelector(`.tka-target-input[data-matrix="${mHandle}"][data-block-idx="${bIdx}"][data-block-field="${bField}"]`);
+                                if (bField === '_nested' && bVal && typeof bVal === 'object') {
+                                    applyMatrixTranslations(bVal, nextParts);
+                                    continue;
+                                }
+                                if (bField === '_blockId') continue;
+                                const input = this.editorContainer.querySelector(
+                                    `.tka-target-input[data-matrix-key="${CSS.escape(chainKey)}"][data-block-field="${CSS.escape(bField)}"]`
+                                );
                                 if (input) {
                                     input.value = bVal;
                                     input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -772,6 +865,9 @@ class TkaEntryTranslatorManager {
                             }
                         }
                     }
+                };
+                if (tData.matrix) {
+                    applyMatrixTranslations(tData.matrix);
                 }
 
                 Craft.cp.displayNotice('Entry translated with AI! Click Save to apply.');
@@ -816,13 +912,17 @@ class TkaEntryTranslatorManager {
                 formData.append(`data[fields][${fHandle}]`, val);
             }
 
-            for (const [mHandle, blocks] of Object.entries(this.dirtyValues.matrix)) {
-                for (const [bIdx, bFields] of Object.entries(blocks)) {
-                    for (const [bField, val] of Object.entries(bFields)) {
-                        formData.append(`data[matrix][${mHandle}][${bIdx}][${bField}]`, val);
+            const appendMatrixFormData = (obj, prefix) => {
+                for (const [key, val] of Object.entries(obj)) {
+                    const nextKey = `${prefix}[${key}]`;
+                    if (val !== null && typeof val === 'object') {
+                        appendMatrixFormData(val, nextKey);
+                    } else if (val !== undefined && val !== null) {
+                        formData.append(nextKey, String(val));
                     }
                 }
-            }
+            };
+            appendMatrixFormData(this.dirtyValues.matrix, 'data[matrix]');
 
             const res = await fetch(Craft.getActionUrl('tka-translations/entries/save'), {
                 method: 'POST',
@@ -861,8 +961,8 @@ class TkaEntryTranslatorManager {
     }
 
     escapeHtml(str) {
-        if (typeof str !== 'string') return '';
-        return str
+        if (str === null || str === undefined) return '';
+        return String(str)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')

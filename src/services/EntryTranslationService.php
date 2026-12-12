@@ -6,8 +6,11 @@ namespace thekitchenagency\translations\services;
 
 use Craft;
 use craft\base\Element;
+use craft\base\Field;
 use craft\base\FieldInterface;
 use craft\elements\Entry;
+use craft\fieldlayoutelements\CustomField;
+use craft\fieldlayoutelements\entries\EntryTitleField;
 use craft\fields\Matrix;
 use craft\fields\PlainText;
 use craft\fields\Table;
@@ -181,33 +184,6 @@ class EntryTranslationService extends Component
      */
     public function calculateEntryTranslationProgress(Entry $sourceEntry, ?Entry $targetEntry, int $sourceSiteId, int $targetSiteId): array
     {
-        if (!$targetEntry) {
-            $comparison = $this->getEntryComparisonData($sourceEntry->id, $sourceSiteId, $targetSiteId);
-            $total = 0;
-            if ($comparison) {
-                foreach ($comparison['fields'] as $f) {
-                    if ($f['handle'] !== 'slug' && trim((string)$f['sourceValue']) !== '') {
-                        $total++;
-                    }
-                }
-                foreach ($comparison['matrixFields'] as $m) {
-                    foreach ($m['blocks'] as $b) {
-                        foreach ($b['fields'] as $bf) {
-                            if (trim(strip_tags((string)$bf['sourceValue'])) !== '') {
-                                $total++;
-                            }
-                        }
-                    }
-                }
-            }
-            return [
-                'total' => max(1, $total),
-                'translated' => 0,
-                'percent' => 0,
-                'status' => 'untranslated',
-            ];
-        }
-
         $comparison = $this->getEntryComparisonData($sourceEntry->id, $sourceSiteId, $targetSiteId);
         if (!$comparison) {
             return [
@@ -218,10 +194,30 @@ class EntryTranslationService extends Component
             ];
         }
 
+        if (!$targetEntry) {
+            $total = 0;
+            $translated = 0;
+            foreach ($comparison['fields'] as $f) {
+                if ($f['handle'] !== 'slug' && trim(strip_tags((string)$f['sourceValue'])) !== '') {
+                    $total++;
+                }
+            }
+            foreach ($comparison['matrixFields'] as $m) {
+                $this->countMatrixBlocksProgress($m['blocks'] ?? [], $total, $translated, false);
+            }
+
+            return [
+                'total' => max(1, $total),
+                'translated' => 0,
+                'percent' => 0,
+                'status' => 'untranslated',
+            ];
+        }
+
         $totalFields = 0;
         $translatedFields = 0;
 
-        // 1. Standard Fields (Title, custom text/HTML fields)
+        // 1. Standard Fields (Title, custom text/HTML/link fields)
         foreach ($comparison['fields'] as $field) {
             if ($field['handle'] === 'slug') {
                 continue;
@@ -237,21 +233,9 @@ class EntryTranslationService extends Component
             }
         }
 
-        // 2. Matrix Blocks
+        // 2. Matrix Blocks (including nested matrices)
         foreach ($comparison['matrixFields'] as $mField) {
-            foreach ($mField['blocks'] as $block) {
-                foreach ($block['fields'] as $bField) {
-                    $bSrc = trim(strip_tags((string)$bField['sourceValue']));
-                    $bTgt = trim(strip_tags((string)$bField['targetValue']));
-
-                    if ($bSrc !== '') {
-                        $totalFields++;
-                        if ($bTgt !== '' && $bTgt !== $bSrc) {
-                            $translatedFields++;
-                        }
-                    }
-                }
-            }
+            $this->countMatrixBlocksProgress($mField['blocks'] ?? [], $totalFields, $translatedFields, true);
         }
 
         $totalFields = max(1, $totalFields);
@@ -270,6 +254,31 @@ class EntryTranslationService extends Component
             'percent' => $percent,
             'status' => $status,
         ];
+    }
+
+    /**
+     * Recursively count translatable/translated fields across Matrix blocks and nested Matrix fields.
+     */
+    protected function countMatrixBlocksProgress(array $blocks, int &$totalFields, int &$translatedFields, bool $compareTarget): void
+    {
+        foreach ($blocks as $block) {
+            foreach ($block['fields'] ?? [] as $bField) {
+                $bSrc = trim(strip_tags((string)($bField['sourceValue'] ?? '')));
+                if ($bSrc !== '') {
+                    $totalFields++;
+                    if ($compareTarget) {
+                        $bTgt = trim(strip_tags((string)($bField['targetValue'] ?? '')));
+                        if ($bTgt !== '' && $bTgt !== $bSrc) {
+                            $translatedFields++;
+                        }
+                    }
+                }
+            }
+
+            foreach ($block['nestedMatrixFields'] ?? [] as $nestedMatrix) {
+                $this->countMatrixBlocksProgress($nestedMatrix['blocks'] ?? [], $totalFields, $translatedFields, $compareTarget);
+            }
+        }
     }
 
     /**
@@ -301,53 +310,86 @@ class EntryTranslationService extends Component
         $entryType = $sourceEntry->getType();
         $fieldLayout = $entryType->getFieldLayout();
 
-        // Extract Standard & Custom Fields
+        // Extract Standard & Custom Fields in layout tab order
         $fieldsData = [];
+        $matrixFieldsData = [];
 
-        // 1. Title
-        $fieldsData[] = [
-            'handle' => 'title',
-            'name' => Craft::t('app', 'Title'),
-            'type' => 'text',
-            'isCore' => true,
-            'sourceValue' => (string)$sourceEntry->title,
-            'targetValue' => $targetEntry ? (string)$targetEntry->title : '',
-            'translatable' => true,
-        ];
+        $tabs = $fieldLayout->getTabs();
+        $firstTabName = !empty($tabs) ? $tabs[0]->name : Craft::t('app', 'Content');
+        $titleAdded = false;
+        $slugAdded = false;
 
-        // 2. Slug
-        $fieldsData[] = [
+        $buildSlugField = static fn(string $tabName): array => [
             'handle' => 'slug',
             'name' => Craft::t('app', 'Slug'),
             'type' => 'slug',
             'isCore' => true,
+            'tabName' => $tabName,
             'sourceValue' => (string)$sourceEntry->slug,
             'targetValue' => $targetEntry ? (string)$targetEntry->slug : '',
             'translatable' => true,
         ];
 
-        // 3. Custom Fields
-        $matrixFieldsData = [];
-
-        foreach ($fieldLayout->getCustomFields() as $field) {
-            if ($field instanceof Matrix) {
-                // Handle Matrix / Page Builder
-                $matrixData = $this->extractMatrixComparison($field, $sourceEntry, $targetEntry, $sourceSiteId, $targetSiteId);
-                if (!empty($matrixData)) {
-                    $matrixFieldsData[] = $matrixData;
+        foreach ($tabs as $tab) {
+            foreach ($tab->getElements() as $el) {
+                if ($el instanceof EntryTitleField && $entryType->hasTitleField && !$titleAdded) {
+                    $fieldsData[] = [
+                        'handle' => 'title',
+                        'name' => trim((string)($el->label($sourceEntry) ?: Craft::t('app', 'Title'))),
+                        'type' => 'text',
+                        'isCore' => true,
+                        'tabName' => $tab->name,
+                        'sourceValue' => (string)$sourceEntry->title,
+                        'targetValue' => $targetEntry ? (string)$targetEntry->title : '',
+                        'translatable' => $entryType->titleTranslationMethod !== Field::TRANSLATION_METHOD_NONE,
+                    ];
+                    $fieldsData[] = $buildSlugField($tab->name);
+                    $titleAdded = true;
+                    $slugAdded = true;
+                    continue;
                 }
-                continue;
-            }
 
-            $fieldInfo = $this->extractFieldComparison($field, $sourceEntry, $targetEntry);
-            if ($fieldInfo !== null) {
-                $fieldsData[] = $fieldInfo;
+                if ($el instanceof CustomField) {
+                    $field = $el->getField();
+                    $label = trim((string)($el->label($sourceEntry) ?: $field->name));
+
+                    if ($field instanceof Matrix) {
+                        $matrixData = $this->extractMatrixComparison($field, $sourceEntry, $targetEntry, $sourceSiteId, $targetSiteId, $label, $tab->name);
+                        if (!empty($matrixData)) {
+                            $matrixFieldsData[] = $matrixData;
+                        }
+                        continue;
+                    }
+
+                    $fieldInfo = $this->extractFieldComparison($field, $sourceEntry, $targetEntry, $label, $tab->name);
+                    if ($fieldInfo !== null) {
+                        $fieldsData[] = $fieldInfo;
+                    }
+                }
             }
+        }
+
+        if ($entryType->hasTitleField && !$titleAdded) {
+            $fallbackTitle = [
+                'handle' => 'title',
+                'name' => Craft::t('app', 'Title'),
+                'type' => 'text',
+                'isCore' => true,
+                'tabName' => $firstTabName,
+                'sourceValue' => (string)$sourceEntry->title,
+                'targetValue' => $targetEntry ? (string)$targetEntry->title : '',
+                'translatable' => $entryType->titleTranslationMethod !== Field::TRANSLATION_METHOD_NONE,
+            ];
+            array_unshift($fieldsData, $fallbackTitle, $buildSlugField($firstTabName));
+            $slugAdded = true;
+        } elseif (!$slugAdded) {
+            array_unshift($fieldsData, $buildSlugField($firstTabName));
         }
 
         return [
             'entry' => [
                 'id' => (int)$sourceEntry->id,
+                'title' => (string)$sourceEntry->title,
                 'sectionId' => (int)$sourceEntry->sectionId,
                 'sectionName' => $sourceEntry->getSection()->name,
                 'typeId' => (int)$entryType->id,
@@ -372,10 +414,17 @@ class EntryTranslationService extends Component
     /**
      * Extract comparison for a single custom field.
      */
-    protected function extractFieldComparison(FieldInterface $field, Entry $sourceEntry, ?Entry $targetEntry): ?array
-    {
+    protected function extractFieldComparison(
+        FieldInterface $field,
+        Entry $sourceEntry,
+        ?Entry $targetEntry,
+        ?string $customLabel = null,
+        ?string $tabName = null
+    ): ?array {
         $handle = $field->handle;
         $class = get_class($field);
+        $label = ($customLabel !== null && $customLabel !== '') ? $customLabel : $field->name;
+        $translatable = $field->translationMethod !== Field::TRANSLATION_METHOD_NONE;
 
         $sourceVal = $sourceEntry->getFieldValue($handle);
         $targetVal = $targetEntry ? $targetEntry->getFieldValue($handle) : null;
@@ -384,12 +433,13 @@ class EntryTranslationService extends Component
         if (str_contains(strtolower($class), 'ckeditor') || str_contains(strtolower($class), 'redactor') || str_contains(strtolower($class), 'richtext')) {
             return [
                 'handle' => $handle,
-                'name' => $field->name,
+                'name' => $label,
                 'type' => 'html',
                 'isCore' => false,
+                'tabName' => $tabName,
                 'sourceValue' => (string)($sourceVal ?? ''),
                 'targetValue' => (string)($targetVal ?? ''),
-                'translatable' => $field->translationMethod !== \craft\base\Field::TRANSLATION_METHOD_NONE,
+                'translatable' => $translatable,
             ];
         }
 
@@ -398,12 +448,41 @@ class EntryTranslationService extends Component
             $isMultiline = (bool)($field->multiline ?? false);
             return [
                 'handle' => $handle,
-                'name' => $field->name,
+                'name' => $label,
                 'type' => $isMultiline ? 'textarea' : 'text',
                 'isCore' => false,
+                'tabName' => $tabName,
                 'sourceValue' => (string)($sourceVal ?? ''),
                 'targetValue' => (string)($targetVal ?? ''),
-                'translatable' => $field->translationMethod !== \craft\base\Field::TRANSLATION_METHOD_NONE,
+                'translatable' => $translatable,
+            ];
+        }
+
+        // Nexus Link field (translatable custom button/link label)
+        if (
+            str_contains(strtolower($class), 'nexus')
+            || (is_object($sourceVal) && property_exists($sourceVal, 'customText') && method_exists($sourceVal, 'getIsEmpty'))
+        ) {
+            $sourceText = (is_object($sourceVal) && property_exists($sourceVal, 'customText'))
+                ? (string)($sourceVal->customText ?? '')
+                : '';
+            $targetText = (is_object($targetVal) && property_exists($targetVal, 'customText'))
+                ? (string)($targetVal->customText ?? '')
+                : '';
+            $linkMeta = (is_object($sourceVal) && method_exists($sourceVal, 'getUrl'))
+                ? (string)($sourceVal->getUrl() ?? '')
+                : '';
+
+            return [
+                'handle' => $handle,
+                'name' => $label,
+                'type' => 'link',
+                'isCore' => false,
+                'tabName' => $tabName,
+                'meta' => $linkMeta,
+                'sourceValue' => $sourceText,
+                'targetValue' => $targetText,
+                'translatable' => $translatable,
             ];
         }
 
@@ -411,12 +490,13 @@ class EntryTranslationService extends Component
         if (is_string($sourceVal)) {
             return [
                 'handle' => $handle,
-                'name' => $field->name,
+                'name' => $label,
                 'type' => strlen($sourceVal) > 80 || str_contains($sourceVal, "\n") ? 'textarea' : 'text',
                 'isCore' => false,
+                'tabName' => $tabName,
                 'sourceValue' => (string)$sourceVal,
                 'targetValue' => (string)($targetVal ?? ''),
-                'translatable' => $field->translationMethod !== \craft\base\Field::TRANSLATION_METHOD_NONE,
+                'translatable' => $translatable,
             ];
         }
 
@@ -426,9 +506,17 @@ class EntryTranslationService extends Component
     /**
      * Extract Matrix / Page Builder blocks comparison (Craft 5 native nested entries).
      */
-    protected function extractMatrixComparison(Matrix $matrixField, Entry $sourceEntry, ?Entry $targetEntry, int $sourceSiteId, int $targetSiteId): array
-    {
+    protected function extractMatrixComparison(
+        Matrix $matrixField,
+        Entry $sourceEntry,
+        ?Entry $targetEntry,
+        int $sourceSiteId,
+        int $targetSiteId,
+        ?string $customLabel = null,
+        ?string $tabName = null
+    ): array {
         $handle = $matrixField->handle;
+        $label = ($customLabel !== null && $customLabel !== '') ? $customLabel : $matrixField->name;
 
         $sourceBlocksQuery = $sourceEntry->getFieldValue($handle);
         $sourceBlocks = $sourceBlocksQuery ? $sourceBlocksQuery->all() : [];
@@ -455,14 +543,70 @@ class EntryTranslationService extends Component
             $blockLayout = $blockType->getFieldLayout();
 
             $blockFields = [];
-            foreach ($blockLayout->getCustomFields() as $bField) {
-                $bInfo = $this->extractFieldComparison($bField, $sourceBlock, $targetBlock);
-                if ($bInfo !== null) {
-                    $blockFields[] = $bInfo;
+            $blockNestedMatrices = [];
+            $titleAdded = false;
+            $tabs = $blockLayout->getTabs();
+            $firstBlockTabName = !empty($tabs) ? $tabs[0]->name : Craft::t('app', 'Content');
+
+            foreach ($tabs as $tab) {
+                foreach ($tab->getElements() as $el) {
+                    if ($el instanceof EntryTitleField && $blockType->hasTitleField && !$titleAdded) {
+                        $blockFields[] = [
+                            'handle' => 'title',
+                            'name' => trim((string)($el->label($sourceBlock) ?: Craft::t('app', 'Title'))),
+                            'type' => 'text',
+                            'isCore' => true,
+                            'tabName' => $tab->name,
+                            'sourceValue' => (string)($sourceBlock->title ?? ''),
+                            'targetValue' => $targetBlock ? (string)($targetBlock->title ?? '') : '',
+                            'translatable' => $blockType->titleTranslationMethod !== Field::TRANSLATION_METHOD_NONE,
+                        ];
+                        $titleAdded = true;
+                        continue;
+                    }
+
+                    if ($el instanceof CustomField) {
+                        $bField = $el->getField();
+                        $bLabel = trim((string)($el->label($sourceBlock) ?: $bField->name));
+
+                        if ($bField instanceof Matrix) {
+                            $nestedMatrix = $this->extractMatrixComparison(
+                                $bField,
+                                $sourceBlock,
+                                $targetBlock,
+                                $sourceSiteId,
+                                $targetSiteId,
+                                $bLabel,
+                                $tab->name
+                            );
+                            if (!empty($nestedMatrix['blocks'])) {
+                                $blockNestedMatrices[] = $nestedMatrix;
+                            }
+                            continue;
+                        }
+
+                        $bInfo = $this->extractFieldComparison($bField, $sourceBlock, $targetBlock, $bLabel, $tab->name);
+                        if ($bInfo !== null) {
+                            $blockFields[] = $bInfo;
+                        }
+                    }
                 }
             }
 
-            if (!empty($blockFields)) {
+            if ($blockType->hasTitleField && !$titleAdded) {
+                array_unshift($blockFields, [
+                    'handle' => 'title',
+                    'name' => Craft::t('app', 'Title'),
+                    'type' => 'text',
+                    'isCore' => true,
+                    'tabName' => $firstBlockTabName,
+                    'sourceValue' => (string)($sourceBlock->title ?? ''),
+                    'targetValue' => $targetBlock ? (string)($targetBlock->title ?? '') : '',
+                    'translatable' => $blockType->titleTranslationMethod !== Field::TRANSLATION_METHOD_NONE,
+                ]);
+            }
+
+            if (!empty($blockFields) || !empty($blockNestedMatrices)) {
                 $blocks[] = [
                     'index' => $index,
                     'sourceId' => (int)$sourceBlock->id,
@@ -470,13 +614,15 @@ class EntryTranslationService extends Component
                     'typeHandle' => $blockType->handle,
                     'typeName' => $blockType->name,
                     'fields' => $blockFields,
+                    'nestedMatrixFields' => $blockNestedMatrices,
                 ];
             }
         }
 
         return [
             'handle' => $handle,
-            'name' => $matrixField->name,
+            'name' => $label,
+            'tabName' => $tabName,
             'blocks' => $blocks,
         ];
     }
@@ -486,6 +632,17 @@ class EntryTranslationService extends Component
      */
     public function saveTargetEntry(int $entryId, int $targetSiteId, array $data): bool
     {
+        $primarySiteId = Craft::$app->getSites()->getPrimarySite()->id;
+        $fallbackSiteId = $primarySiteId !== $targetSiteId ? $primarySiteId : '*';
+
+        /** @var Entry|null $sourceEntry */
+        $sourceEntry = Entry::find()
+            ->id($entryId)
+            ->siteId($fallbackSiteId)
+            ->status(null)
+            ->one()
+            ?: Entry::find()->id($entryId)->siteId('*')->status(null)->one();
+
         /** @var Entry|null $targetEntry */
         $targetEntry = Entry::find()
             ->id($entryId)
@@ -494,8 +651,6 @@ class EntryTranslationService extends Component
             ->one();
 
         if (!$targetEntry) {
-            /** @var Entry|null $sourceEntry */
-            $sourceEntry = Entry::find()->id($entryId)->status(null)->one();
             if (!$sourceEntry) {
                 throw new Exception("Source entry [{$entryId}] not found.");
             }
@@ -522,7 +677,7 @@ class EntryTranslationService extends Component
         // Set Custom Fields
         if (isset($data['fields']) && is_array($data['fields'])) {
             foreach ($data['fields'] as $fieldHandle => $fieldValue) {
-                $targetEntry->setFieldValue($fieldHandle, $fieldValue);
+                $this->applyFieldValueToElement($targetEntry, $sourceEntry, (string)$fieldHandle, $fieldValue);
             }
         }
 
@@ -537,53 +692,147 @@ class EntryTranslationService extends Component
             ]));
         }
 
-        // Set and save Matrix Blocks Fields
+        // Set and save Matrix Blocks Fields (including nested Matrix fields)
         if (isset($data['matrix']) && is_array($data['matrix'])) {
             foreach ($data['matrix'] as $matrixHandle => $blocksData) {
-                $targetBlocksQuery = $targetEntry->getFieldValue($matrixHandle);
-                if ($targetBlocksQuery) {
-                    $targetBlocks = $targetBlocksQuery->all();
-                    $targetBlocksById = [];
-                    foreach ($targetBlocks as $idx => $tb) {
-                        $targetBlocksById[$tb->id] = $tb;
-                        if ($tb->canonicalId) {
-                            $targetBlocksById[$tb->canonicalId] = $tb;
-                        }
-                    }
-
-                    foreach ($blocksData as $blockIndex => $blockValues) {
-                        /** @var Entry|null $targetBlock */
-                        $targetBlock = $targetBlocksById[(int)$blockIndex] ?? ($targetBlocks[$blockIndex] ?? null);
-                        if ($targetBlock) {
-                            if ($targetBlock->siteId !== $targetSiteId) {
-                                $localizedBlock = Craft::$app->getEntries()->getEntryById($targetBlock->id, $targetSiteId);
-                                if ($localizedBlock) {
-                                    $targetBlock = $localizedBlock;
-                                } else {
-                                    $targetBlock->siteId = $targetSiteId;
-                                }
-                            }
-
-                            foreach ($blockValues as $bHandle => $bVal) {
-                                $targetBlock->setFieldValue($bHandle, $bVal);
-                            }
-                            $targetBlock->setEnabledForSite(true);
-                            // Save block for target site only, without propagating to other sites
-                            if (!Craft::$app->getElements()->saveElement($targetBlock, false, false)) {
-                                $errors = $targetBlock->getFirstErrors();
-                                throw new Exception(Craft::t('tka-translations', 'Failed to save block #{index} ({type}): {errors}', [
-                                    'index' => is_numeric($blockIndex) ? (int)$blockIndex + 1 : $blockIndex,
-                                    'type' => $targetBlock->getType()->name,
-                                    'errors' => implode(', ', $errors),
-                                ]));
-                            }
-                        }
-                    }
+                if (!is_array($blocksData)) {
+                    continue;
                 }
+                $this->saveMatrixBlocks($targetEntry, $sourceEntry, (string)$matrixHandle, $blocksData, $targetSiteId);
             }
         }
 
         return true;
+    }
+
+    /**
+     * Apply a single translated value (native title, Nexus link customText, or regular field) to an Entry element.
+     */
+    protected function applyFieldValueToElement(Entry $targetElement, ?Entry $sourceElement, string $handle, mixed $value): void
+    {
+        if ($handle === 'title') {
+            $targetElement->title = trim((string)$value);
+            return;
+        }
+
+        $field = $targetElement->getFieldLayout()?->getFieldByHandle($handle);
+        if ($field && str_contains(strtolower(get_class($field)), 'nexus')) {
+            $link = $targetElement->getFieldValue($handle);
+            if (!is_object($link) || (method_exists($link, 'getIsEmpty') && $link->getIsEmpty())) {
+                $sourceLink = $sourceElement ? $sourceElement->getFieldValue($handle) : null;
+                if (is_object($sourceLink)) {
+                    $link = $sourceLink;
+                }
+            }
+            if (is_object($link) && property_exists($link, 'customText')) {
+                $updatedLink = clone $link;
+                $updatedLink->customText = (string)$value;
+                $targetElement->setFieldValue($handle, $updatedLink);
+                return;
+            }
+        }
+
+        $targetElement->setFieldValue($handle, $value);
+    }
+
+    /**
+     * Recursively save translated fields for Matrix blocks and any nested Matrix blocks.
+     */
+    protected function saveMatrixBlocks(
+        Entry $ownerTargetEntry,
+        ?Entry $ownerSourceEntry,
+        string $matrixHandle,
+        array $blocksData,
+        int $targetSiteId
+    ): void {
+        $targetBlocksQuery = $ownerTargetEntry->getFieldValue($matrixHandle);
+        if (!$targetBlocksQuery) {
+            return;
+        }
+
+        $targetBlocks = $targetBlocksQuery->all();
+        $targetBlocksById = [];
+        foreach ($targetBlocks as $tb) {
+            $targetBlocksById[(int)$tb->id] = $tb;
+            if ($tb->canonicalId) {
+                $targetBlocksById[(int)$tb->canonicalId] = $tb;
+            }
+        }
+
+        $sourceBlocksQuery = $ownerSourceEntry ? $ownerSourceEntry->getFieldValue($matrixHandle) : null;
+        $sourceBlocks = $sourceBlocksQuery ? $sourceBlocksQuery->all() : [];
+        $sourceBlocksById = [];
+        foreach ($sourceBlocks as $sb) {
+            $sourceBlocksById[(int)$sb->id] = $sb;
+        }
+
+        foreach ($blocksData as $blockIndex => $blockValues) {
+            if (!is_array($blockValues)) {
+                continue;
+            }
+
+            $nestedData = (isset($blockValues['_nested']) && is_array($blockValues['_nested']))
+                ? $blockValues['_nested']
+                : null;
+            unset($blockValues['_nested']);
+
+            $explicitBlockId = (isset($blockValues['_blockId']) && is_numeric($blockValues['_blockId']))
+                ? (int)$blockValues['_blockId']
+                : null;
+            unset($blockValues['_blockId']);
+
+            /** @var Entry|null $targetBlock */
+            $targetBlock = null;
+            if ($explicitBlockId !== null && isset($targetBlocksById[$explicitBlockId])) {
+                $targetBlock = $targetBlocksById[$explicitBlockId];
+            } elseif (is_numeric($blockIndex) && isset($targetBlocks[(int)$blockIndex])) {
+                $targetBlock = $targetBlocks[(int)$blockIndex];
+            } elseif (is_numeric($blockIndex) && isset($targetBlocksById[(int)$blockIndex])) {
+                $targetBlock = $targetBlocksById[(int)$blockIndex];
+            }
+
+            if (!$targetBlock) {
+                continue;
+            }
+
+            $sourceBlock = $sourceBlocksById[(int)$targetBlock->id]
+                ?? ($targetBlock->canonicalId ? ($sourceBlocksById[(int)$targetBlock->canonicalId] ?? null) : null)
+                ?? (is_numeric($blockIndex) ? ($sourceBlocks[(int)$blockIndex] ?? null) : null);
+
+            if ((int)$targetBlock->siteId !== $targetSiteId) {
+                $localizedBlock = Craft::$app->getEntries()->getEntryById($targetBlock->id, $targetSiteId);
+                if ($localizedBlock) {
+                    $targetBlock = $localizedBlock;
+                } else {
+                    $targetBlock->siteId = $targetSiteId;
+                }
+            }
+
+            if (!empty($blockValues)) {
+                foreach ($blockValues as $bHandle => $bVal) {
+                    $this->applyFieldValueToElement($targetBlock, $sourceBlock, (string)$bHandle, $bVal);
+                }
+                $targetBlock->setEnabledForSite(true);
+                // Save block for target site only, without propagating to other sites
+                if (!Craft::$app->getElements()->saveElement($targetBlock, false, false)) {
+                    $errors = $targetBlock->getFirstErrors();
+                    throw new Exception(Craft::t('tka-translations', 'Failed to save block #{index} ({type}): {errors}', [
+                        'index' => is_numeric($blockIndex) ? (int)$blockIndex + 1 : $blockIndex,
+                        'type' => $targetBlock->getType()->name,
+                        'errors' => implode(', ', $errors),
+                    ]));
+                }
+            }
+
+            if ($nestedData !== null) {
+                foreach ($nestedData as $nestedHandle => $nestedBlocksData) {
+                    if (!is_array($nestedBlocksData)) {
+                        continue;
+                    }
+                    $this->saveMatrixBlocks($targetBlock, $sourceBlock, (string)$nestedHandle, $nestedBlocksData, $targetSiteId);
+                }
+            }
+        }
     }
 
     /**
@@ -632,29 +881,62 @@ class EntryTranslationService extends Component
             }
         }
 
-        // 2. Translate Matrix Fields
+        // 2. Translate Matrix Fields (recursively)
         foreach ($comparison['matrixFields'] as $mField) {
             $mHandle = $mField['handle'];
-            $translatedData['matrix'][$mHandle] = [];
+            $translatedData['matrix'][$mHandle] = $this->aiTranslateBlocks(
+                $mField['blocks'] ?? [],
+                $ai,
+                $targetLang,
+                $sourceLang,
+                $provider
+            );
+        }
 
-            foreach ($mField['blocks'] as $block) {
-                $bIdx = $block['index'];
-                $translatedData['matrix'][$mHandle][$bIdx] = [];
+        return $translatedData;
+    }
 
-                foreach ($block['fields'] as $bField) {
-                    $bSrcVal = trim((string)$bField['sourceValue']);
-                    if ($bSrcVal === '') {
-                        continue;
-                    }
+    /**
+     * Recursively AI-translate fields across Matrix blocks and nested Matrix fields.
+     */
+    protected function aiTranslateBlocks(
+        array $blocks,
+        $ai,
+        string $targetLang,
+        string $sourceLang,
+        ?string $provider
+    ): array {
+        $result = [];
+        foreach ($blocks as $block) {
+            $bIdx = $block['index'];
+            $result[$bIdx] = [];
 
-                    $translatedBVal = $ai->translate($bSrcVal, $targetLang, $sourceLang, $provider);
-                    if ($translatedBVal !== null) {
-                        $translatedData['matrix'][$mHandle][$bIdx][$bField['handle']] = $translatedBVal;
-                    }
+            foreach ($block['fields'] ?? [] as $bField) {
+                $bSrcVal = trim((string)($bField['sourceValue'] ?? ''));
+                if ($bSrcVal === '') {
+                    continue;
+                }
+
+                $translatedBVal = $ai->translate($bSrcVal, $targetLang, $sourceLang, $provider);
+                if ($translatedBVal !== null) {
+                    $result[$bIdx][$bField['handle']] = $translatedBVal;
+                }
+            }
+
+            foreach ($block['nestedMatrixFields'] ?? [] as $nestedMatrix) {
+                $nestedTranslated = $this->aiTranslateBlocks(
+                    $nestedMatrix['blocks'] ?? [],
+                    $ai,
+                    $targetLang,
+                    $sourceLang,
+                    $provider
+                );
+                if (!empty($nestedTranslated)) {
+                    $result[$bIdx]['_nested'][$nestedMatrix['handle']] = $nestedTranslated;
                 }
             }
         }
 
-        return $translatedData;
+        return $result;
     }
 }

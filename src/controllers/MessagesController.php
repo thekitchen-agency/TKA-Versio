@@ -21,6 +21,7 @@ class MessagesController extends Controller
      */
     public function actionIndex(?string $category = null): Response
     {
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
         $this->getView()->registerAssetBundle(CpAsset::class);
 
         $settings = Plugin::getInstance()->getSettings();
@@ -54,8 +55,9 @@ class MessagesController extends Controller
     public function actionGetTranslations(): Response
     {
         $this->requireAcceptsJson();
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
 
-        $category = (string)$this->request->getParam('category', 'site');
+        $category = $this->sanitizeCategory((string)$this->request->getParam('category', 'site'));
         $params = [
             'page' => (int)$this->request->getParam('page', 1),
             'perPage' => (int)$this->request->getParam('perPage', 50),
@@ -84,7 +86,7 @@ class MessagesController extends Controller
         $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
 
         $message = (string)$this->request->getRequiredBodyParam('message');
-        $category = (string)$this->request->getRequiredBodyParam('category');
+        $category = $this->sanitizeCategory((string)$this->request->getRequiredBodyParam('category'));
         $translations = (array)$this->request->getBodyParam('translations', []);
 
         $sourceId = Plugin::getInstance()->messages->addMessage($message, $category, $translations);
@@ -113,7 +115,7 @@ class MessagesController extends Controller
         $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
 
         $translations = (array)$this->request->getRequiredBodyParam('translations');
-        $category = (string)$this->request->getBodyParam('category', 'site');
+        $category = $this->sanitizeCategory((string)$this->request->getBodyParam('category', 'site'));
 
         $success = Plugin::getInstance()->messages->saveBatch($translations, $category);
 
@@ -135,7 +137,7 @@ class MessagesController extends Controller
         $this->requirePermission(Plugin::PERMISSION_MANAGE_TRANSLATIONS);
 
         $sourceIds = (array)$this->request->getRequiredBodyParam('sourceIds');
-        $category = (string)$this->request->getBodyParam('category', 'site');
+        $category = $this->sanitizeCategory((string)$this->request->getBodyParam('category', 'site'));
 
         $success = Plugin::getInstance()->messages->deleteBatch($sourceIds, $category);
 
@@ -175,5 +177,18 @@ class MessagesController extends Controller
             'success' => true,
             'translation' => $translation,
         ]);
+    }
+
+    /**
+     * Validate and sanitize category handle against configured categories.
+     */
+    private function sanitizeCategory(string $category): string
+    {
+        $categories = Plugin::getInstance()->getSettings()->getCategories();
+        if (in_array($category, $categories, true)) {
+            return $category;
+        }
+
+        return $categories[0] ?? 'site';
     }
 }

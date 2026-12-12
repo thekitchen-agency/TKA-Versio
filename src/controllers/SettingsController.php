@@ -17,6 +17,7 @@ class SettingsController extends Controller
 {
     public function actionIndex(): Response
     {
+        $this->requirePermission(Plugin::PERMISSION_MANAGE_SETTINGS);
         $this->getView()->registerAssetBundle(CpAsset::class);
         $settings = Plugin::getInstance()->getSettings();
 

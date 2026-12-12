@@ -186,7 +186,8 @@ class MessagesService extends Component
                 ]
             )->execute();
 
-            $sourceId = (int)$db->getLastInsertID('{{%tka_source_messages}}');
+            $sequenceName = $db->getSchema()->getTableSchema('{{%tka_source_messages}}')?->sequenceName ?? '';
+            $sourceId = (int)$db->getLastInsertID($sequenceName);
 
             // Insert initial translations if provided
             if (!empty($translations)) {

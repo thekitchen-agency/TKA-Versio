@@ -218,6 +218,9 @@ class AiTranslationService extends Component
             'gemini-2.5-flash' => 'gemini-flash-latest',
         ];
         $model = $modelMap[$model] ?? $model;
+        if (!preg_match('/^[\w.\-]+$/', $model)) {
+            $model = 'gemini-flash-latest';
+        }
 
         $systemPrompt = "You are a professional website and UI copy translator. Translate the provided string accurately into {$targetLocale}. Preserve all placeholders like {title} or %s, HTML tags, and markdown formatting. Return ONLY the raw translated text with no extra commentary, explanations, or quotes.";
 
@@ -225,6 +228,7 @@ class AiTranslationService extends Component
         $payload = [
             'headers' => [
                 'Content-Type' => 'application/json',
+                'x-goog-api-key' => $apiKey,
             ],
             'json' => [
                 'contents' => [
@@ -246,7 +250,7 @@ class AiTranslationService extends Component
 
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
             try {
-                $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent?key={$apiKey}";
+                $endpoint = "https://generativelanguage.googleapis.com/v1beta/models/{$model}:generateContent";
                 $response = $client->post($endpoint, $payload);
                 break; // Success
             } catch (\GuzzleHttp\Exception\ClientException $e) {

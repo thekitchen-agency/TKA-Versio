@@ -15,14 +15,18 @@ class Settings extends Model
 {
     public string $pluginName = 'TKA Versio';
     public string $sourceLanguage = '';
-    public array $categories = ['site'];
-    public bool $compileToFiles = true;
+    /** @var array|string|null */
+    public array|string|null $categories = ['site'];
+    public bool|string|int $compileToFiles = true;
     public string $compilationPath = '@translations';
-    public bool $addMissingTranslations = false;
-    public bool $addMissingSiteRequestOnly = true;
-    public array $scanPaths = [];
-    public array $excludedMessages = [];
-    public array $translatableSections = []; // Empty means all multi-site sections
+    public bool|string|int $addMissingTranslations = false;
+    public bool|string|int $addMissingSiteRequestOnly = true;
+    /** @var array|string|null */
+    public array|string|null $scanPaths = [];
+    /** @var array|string|null */
+    public array|string|null $excludedMessages = [];
+    /** @var array|string|null */
+    public array|string|null $translatableSections = []; // Empty means all multi-site sections
 
     // AI Translation Settings
     public string $defaultAiProvider = 'deepl'; // 'deepl', 'openai', 'gemini'
@@ -33,10 +37,39 @@ class Settings extends Model
     public ?string $geminiApiKey = null;
     public string $geminiModel = 'gemini-flash-latest';
 
+    public function init(): void
+    {
+        parent::init();
+        $this->normalizeAttributes();
+    }
+
+    public function beforeValidate(): bool
+    {
+        $this->normalizeAttributes();
+        return parent::beforeValidate();
+    }
+
+    private function normalizeAttributes(): void
+    {
+        foreach (['categories', 'scanPaths', 'excludedMessages', 'translatableSections'] as $attr) {
+            if (!is_array($this->$attr)) {
+                $this->$attr = [];
+            }
+        }
+
+        if (empty($this->categories)) {
+            $this->categories = ['site'];
+        }
+
+        $this->compileToFiles = (bool)$this->compileToFiles;
+        $this->addMissingTranslations = (bool)$this->addMissingTranslations;
+        $this->addMissingSiteRequestOnly = (bool)$this->addMissingSiteRequestOnly;
+    }
+
     public function defineRules(): array
     {
         return [
-            [['pluginName', 'compilationPath', 'defaultAiProvider', 'deeplApiKey', 'deeplApiType', 'openaiApiKey', 'openaiModel', 'geminiApiKey', 'geminiModel'], 'string'],
+            [['pluginName', 'sourceLanguage', 'compilationPath', 'defaultAiProvider', 'deeplApiKey', 'deeplApiType', 'openaiApiKey', 'openaiModel', 'geminiApiKey', 'geminiModel'], 'string'],
             [['categories', 'scanPaths', 'excludedMessages', 'translatableSections'], 'safe'],
             [['compileToFiles', 'addMissingTranslations', 'addMissingSiteRequestOnly'], 'boolean'],
             ['categories', 'default', 'value' => ['site']],
@@ -106,17 +139,20 @@ class Settings extends Model
 
     public function getDeeplApiKey(): ?string
     {
-        return App::parseEnv($this->deeplApiKey);
+        $key = App::parseEnv($this->deeplApiKey);
+        return $key !== null ? trim($key) : null;
     }
 
     public function getOpenaiApiKey(): ?string
     {
-        return App::parseEnv($this->openaiApiKey);
+        $key = App::parseEnv($this->openaiApiKey);
+        return $key !== null ? trim($key) : null;
     }
 
     public function getGeminiApiKey(): ?string
     {
-        return App::parseEnv($this->geminiApiKey);
+        $key = App::parseEnv($this->geminiApiKey);
+        return $key !== null ? trim($key) : null;
     }
 
     public function hasAiTranslationConfigured(): bool
